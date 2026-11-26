@@ -4,6 +4,11 @@
  */
 
 import type { ContainerConfig } from "signalk-container-helper";
+import {
+  DEFAULT_SNAPSHOT_PATHS,
+  MAX_SNAPSHOT_PATHS,
+  isValidSnapshotPath,
+} from "./snapshot.js";
 
 export const PLUGIN_ID = "signalk-ollama";
 export const PLUGIN_NAME = "Ollama";
@@ -55,11 +60,34 @@ export interface McpSettings {
   connections: McpConnectionSettings[];
 }
 
+export interface SnapshotSettings {
+  /** Read live values through MCP before each chat turn and hand them to the model. */
+  enabled: boolean;
+  /** Signal K paths read with the MCP server's get_values tool. */
+  paths: string[];
+  /** Also offer the MCP tools when a snapshot was sent (off: small models misuse them). */
+  withTools: boolean;
+}
+
 export interface ChatSettings {
   /** Prepend a system prompt to chats that don't bring their own. */
   useSystemPrompt: boolean;
   /** Custom system prompt; empty means DEFAULT_SYSTEM_PROMPT. */
   systemPrompt: string;
+  snapshot: SnapshotSettings;
+  /** Pre-fill Ollama's prompt cache with the system prompt and tools at start. */
+  warmup: boolean;
+  /** Ollama keep_alive for chat requests, e.g. "30m"; "-1" keeps the model loaded. */
+  keepAlive: string;
+}
+
+export const DEFAULT_KEEP_ALIVE = "30m";
+
+/** Ollama durations: "30m", "24h", "90s", "-1" (forever), "0" (unload). */
+export function isValidKeepAlive(value: unknown): value is string {
+  return (
+    typeof value === "string" && /^-?\d+(\.\d+)?(ms|s|m|h)?$/.test(value.trim())
+  );
 }
 
 export interface OllamaSettings {
@@ -154,7 +182,17 @@ export function defaultSettings(): OllamaSettings {
         },
       ],
     },
-    chat: { useSystemPrompt: true, systemPrompt: "" },
+    chat: {
+      useSystemPrompt: true,
+      systemPrompt: "",
+      snapshot: {
+        enabled: true,
+        paths: [...DEFAULT_SNAPSHOT_PATHS],
+        withTools: false,
+      },
+      warmup: true,
+      keepAlive: DEFAULT_KEEP_ALIVE,
+    },
   };
 }
 
@@ -194,6 +232,20 @@ export function isValidMcpUrl(value: unknown): value is string {
   } catch {
     return false;
   }
+}
+
+function sanitizeSnapshotPaths(raw: unknown[]): string[] {
+  const seen = new Set<string>();
+  const paths: string[] = [];
+  for (const entry of raw) {
+    if (!isValidSnapshotPath(entry)) continue;
+    const path = entry.trim();
+    if (seen.has(path)) continue;
+    seen.add(path);
+    paths.push(path);
+    if (paths.length >= MAX_SNAPSHOT_PATHS) break;
+  }
+  return paths;
 }
 
 function sanitizeMcpConnections(raw: unknown): McpConnectionSettings[] {
@@ -262,7 +314,28 @@ export function applyDefaults(raw: unknown): OllamaSettings {
     adv.gpu === "amd" || adv.gpu === "nvidia" ? adv.gpu : defaults.advanced.gpu;
 
   const chatRaw = isRecord(raw.chat) ? raw.chat : {};
+  const snapRaw = isRecord(chatRaw.snapshot) ? chatRaw.snapshot : {};
   const chat: ChatSettings = {
+    snapshot: {
+      enabled:
+        typeof snapRaw.enabled === "boolean"
+          ? snapRaw.enabled
+          : defaults.chat.snapshot.enabled,
+      paths: Array.isArray(snapRaw.paths)
+        ? sanitizeSnapshotPaths(snapRaw.paths)
+        : defaults.chat.snapshot.paths,
+      withTools:
+        typeof snapRaw.withTools === "boolean"
+          ? snapRaw.withTools
+          : defaults.chat.snapshot.withTools,
+    },
+    warmup:
+      typeof chatRaw.warmup === "boolean"
+        ? chatRaw.warmup
+        : defaults.chat.warmup,
+    keepAlive: isValidKeepAlive(chatRaw.keepAlive)
+      ? chatRaw.keepAlive.trim()
+      : defaults.chat.keepAlive,
     useSystemPrompt:
       typeof chatRaw.useSystemPrompt === "boolean"
         ? chatRaw.useSystemPrompt
@@ -531,6 +604,60 @@ export const CONFIG_SCHEMA = {
           description:
             "Leave empty to use the built-in Signal K prompt. Keep it short: " +
             "it is sent on every turn, next to the MCP tool descriptions.",
+        },
+        snapshot: {
+          type: "object",
+          title: "Live data snapshot",
+          properties: {
+            enabled: {
+              type: "boolean",
+              title: "Send a live data snapshot with each question",
+              default: true,
+              description:
+                "Before each chat turn, read the paths below through an MCP " +
+                "server's get_values tool (signalk-mcp has one) and give the " +
+                "model the values already converted to knots, degrees, °C " +
+                "and so on. Small models then answer most questions about " +
+                "the boat without a tool call.",
+            },
+            paths: {
+              type: "array",
+              title: "Signal K paths",
+              items: { type: "string" },
+              default: [...DEFAULT_SNAPSHOT_PATHS],
+              description: `Up to ${MAX_SNAPSHOT_PATHS} paths. Unavailable ones are left out.`,
+            },
+            withTools: {
+              type: "boolean",
+              title: "Also offer MCP tools with a snapshot",
+              default: false,
+              description:
+                "Off: when a snapshot was sent, the model answers from it " +
+                "without tools. Small models such as llama3.2:3b otherwise " +
+                "call a tool on every turn, even when the snapshot already " +
+                "has the answer. Turn on for a larger model that should look " +
+                "up anything the snapshot doesn't cover.",
+            },
+          },
+        },
+        warmup: {
+          type: "boolean",
+          title: "Warm up the prompt cache",
+          default: true,
+          description:
+            "When Ollama is ready, process the system prompt and MCP tool " +
+            "descriptions once, so the first question doesn't pay for them. " +
+            "Ollama reuses that work while the prompt starts the same way " +
+            "and the model stays loaded.",
+        },
+        keepAlive: {
+          type: "string",
+          title: "Keep model loaded for",
+          default: DEFAULT_KEEP_ALIVE,
+          description:
+            'Ollama keep_alive for chat requests, e.g. "30m" or "24h"; ' +
+            '"-1" keeps the model (and its prompt cache) loaded until Ollama ' +
+            "restarts. The model's memory stays in use for that long.",
         },
       },
     },

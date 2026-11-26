@@ -38,7 +38,12 @@ import {
   type PullEvent,
   type ToolCall,
 } from "./ollama-api.js";
-import { McpConnectionClient, toOllamaTool } from "./mcp-client.js";
+import {
+  McpConnectionClient,
+  toOllamaTool,
+  type McpToolDefinition,
+} from "./mcp-client.js";
+import { SNAPSHOT_TOOL, formatSnapshot, snapshotPreamble } from "./snapshot.js";
 
 export const PLUGIN_ID = "signalk-ollama";
 
@@ -268,6 +273,7 @@ export class OllamaService {
     this.lastError = null;
     this.app.setPluginStatus(`Running ${IMAGE}:${tag} at ${address}`);
     await this.reconcileModels(runId, address);
+    await this.warmUp(runId, address);
   }
 
   /**
@@ -447,10 +453,17 @@ export class OllamaService {
     const { connections, enabled: mcpEnabled } = this.settings.mcp;
     const tools: OllamaToolDefinition[] = [];
     const toolIndex = new Map<string, McpConnectionClient>();
-    const statuses: McpConnectionStatus[] = [];
+    // Probed in parallel, but assembled in config order below: the tool list
+    // is part of the prompt prefix, and a list whose order depends on which
+    // server answered first would break Ollama's prompt cache at random.
+    const results: {
+      status: McpConnectionStatus;
+      client?: McpConnectionClient;
+      defs: McpToolDefinition[];
+    }[] = [];
 
     await Promise.all(
-      connections.map(async (conn) => {
+      connections.map(async (conn, i) => {
         // Never echo the token back: this status goes out over
         // /api/mcp/status and into the downloadable session log.
         const base = {
@@ -460,24 +473,38 @@ export class OllamaService {
           hasToken: conn.token !== undefined,
         };
         if (!mcpEnabled || !conn.enabled) {
-          statuses.push({ ...base, toolCount: 0, error: null });
+          results[i] = {
+            status: { ...base, toolCount: 0, error: null },
+            defs: [],
+          };
           return;
         }
         const client = this.mcpClient(conn.name, conn.url, conn.token);
         try {
           const defs = await client.listTools();
-          for (const def of defs) {
-            if (toolIndex.has(def.name)) continue;
-            toolIndex.set(def.name, client);
-            tools.push(toOllamaTool(def));
-          }
-          statuses.push({ ...base, toolCount: defs.length, error: null });
+          results[i] = {
+            status: { ...base, toolCount: defs.length, error: null },
+            client,
+            defs,
+          };
         } catch (err) {
           client.reset();
-          statuses.push({ ...base, toolCount: 0, error: errMsg(err) });
+          results[i] = {
+            status: { ...base, toolCount: 0, error: errMsg(err) },
+            defs: [],
+          };
         }
       }),
     );
+    for (const { client, defs } of results) {
+      if (!client) continue;
+      for (const def of defs) {
+        if (toolIndex.has(def.name)) continue;
+        toolIndex.set(def.name, client);
+        tools.push(toOllamaTool(def));
+      }
+    }
+    const statuses = results.map((r) => r.status);
     return { tools, toolIndex, statuses };
   }
 
@@ -523,6 +550,111 @@ export class OllamaService {
         client.reset();
         return `error calling ${call.function.name}: ${errMsg(retryErr)}`;
       }
+    }
+  }
+
+  /**
+   * Put a live data snapshot in front of the latest user message, read with
+   * the MCP `get_values` tool. Non-fatal: any problem just means the model
+   * gets the question as asked (and is offered the tools as usual).
+   * `sent` tells the caller whether a snapshot went in.
+   */
+  private async withSnapshot(
+    messages: ChatMessage[],
+    toolIndex: Map<string, McpConnectionClient>,
+    sessionId: string | undefined,
+  ): Promise<{ messages: ChatMessage[]; sent: boolean }> {
+    const unchanged = { messages, sent: false };
+    const { enabled, paths } = this.settings.chat.snapshot;
+    if (!enabled || paths.length === 0) return unchanged;
+    const lastUser = messages.map((m) => m.role).lastIndexOf("user");
+    if (lastUser < 0) return unchanged;
+    const client = toolIndex.get(SNAPSHOT_TOOL);
+    if (!client) {
+      this.logSession(
+        sessionId,
+        `snapshot: skipped, no MCP connection offers ${SNAPSHOT_TOOL}`,
+      );
+      return unchanged;
+    }
+    const startedMs = Date.now();
+    let snapshot: string | null;
+    try {
+      const result = await client.callTool(SNAPSHOT_TOOL, { paths });
+      const text = (result.content ?? [])
+        .map((item) => (typeof item.text === "string" ? item.text : ""))
+        .join("\n");
+      snapshot = result.isError ? null : formatSnapshot(text);
+      if (result.isError) {
+        this.logSession(sessionId, `snapshot: ${SNAPSHOT_TOOL} error: ${text}`);
+      }
+    } catch (err) {
+      client.reset();
+      this.logSession(sessionId, `snapshot: failed: ${errMsg(err)}`);
+      return unchanged;
+    }
+    if (snapshot === null) {
+      this.logSession(sessionId, "snapshot: no values available");
+      return unchanged;
+    }
+    this.logSession(
+      sessionId,
+      `snapshot (${Date.now() - startedMs}ms):\n${snapshot}`,
+    );
+    return {
+      messages: messages.map((m, i) =>
+        i === lastUser
+          ? { ...m, content: snapshotPreamble(snapshot) + m.content }
+          : m,
+      ),
+      sent: true,
+    };
+  }
+
+  /**
+   * Pre-fill Ollama's prompt cache: process the system prompt and the MCP
+   * tool list once for the first configured model, generating a single
+   * token, so the first real question starts from cached work. Ollama
+   * reuses a cached prefix only while the model stays loaded (keep_alive)
+   * and the prompt starts byte-for-byte the same, so this uses exactly the
+   * prefix chat() builds. Non-fatal.
+   */
+  private async warmUp(runId: number, address: string): Promise<void> {
+    const { warmup, keepAlive } = this.settings.chat;
+    const model = this.settings.models.find(
+      (m) => this.modelStates.get(m)?.status === "ready",
+    );
+    if (!warmup || !model || !this.active(runId)) return;
+    const startedMs = Date.now();
+    try {
+      const probed = await this.probeMcpConnections();
+      if (!this.active(runId)) return;
+      // Mirror what chat() will send: no tools when a snapshot replaces them.
+      const { snapshot } = this.settings.chat;
+      const tools =
+        snapshot.enabled &&
+        snapshot.paths.length > 0 &&
+        !snapshot.withTools &&
+        probed.toolIndex.has(SNAPSHOT_TOOL)
+          ? []
+          : probed.tools;
+      const systemPrompt = effectiveSystemPrompt(this.settings.chat);
+      const messages: ChatMessage[] = [
+        ...(systemPrompt !== null
+          ? [{ role: "system" as const, content: systemPrompt }]
+          : []),
+        { role: "user", content: "" },
+      ];
+      await chatStream(address, model, messages, () => undefined, {
+        tools,
+        keepAlive,
+        numPredict: 1,
+      });
+      this.app.debug(
+        `prompt cache warmed for ${model} (${tools.length} tools) in ${Date.now() - startedMs}ms`,
+      );
+    } catch (err) {
+      this.app.debug(`prompt cache warm-up failed: ${errMsg(err)}`);
     }
   }
 
@@ -587,10 +719,23 @@ export class OllamaService {
                 : "custom"
         }`,
       );
+      const snap = await this.withSnapshot(messages, toolIndex, sessionId);
+      // Small models (llama3.2's chat template tells them to "respond with
+      // a JSON for a function call" whenever tools are present) call a tool
+      // on every turn even when the snapshot already answers the question.
+      // So once a snapshot went in, tools are only offered if asked for.
+      const offeredTools =
+        snap.sent && !this.settings.chat.snapshot.withTools ? [] : tools;
+      if (offeredTools !== tools) {
+        this.logSession(
+          sessionId,
+          "tools not offered: answering from the snapshot",
+        );
+      }
       const conversation: ChatMessage[] =
         systemPrompt !== null && !callerHasSystem
-          ? [{ role: "system", content: systemPrompt }, ...messages]
-          : [...messages];
+          ? [{ role: "system", content: systemPrompt }, ...snap.messages]
+          : [...snap.messages];
       for (let round = 1; ; round += 1) {
         let roundContent = "";
         let pendingToolCalls: ToolCall[] = [];
@@ -612,7 +757,7 @@ export class OllamaService {
             }
             onChunk(chunk);
           },
-          { tools },
+          { tools: offeredTools, keepAlive: this.settings.chat.keepAlive },
         );
         if (pendingToolCalls.length === 0 || round >= MAX_TOOL_ROUNDS) {
           this.logSession(
@@ -702,6 +847,7 @@ export class OllamaService {
         `Running ${IMAGE}:${resolvedTag} at ${this.uri}`,
       );
       await this.reconcileModels(runId, this.uri);
+      await this.warmUp(runId, this.uri);
     });
   }
 

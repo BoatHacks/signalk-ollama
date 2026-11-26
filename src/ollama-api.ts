@@ -147,6 +147,10 @@ export interface ChatStreamOptions {
   signal?: AbortSignal;
   /** Tools offered to the model (Ollama tool-calling); omitted when empty. */
   tools?: OllamaToolDefinition[];
+  /** How long Ollama keeps the model (and its prompt cache) loaded, e.g. "30m". */
+  keepAlive?: string;
+  /** Cap on generated tokens; the warm-up uses 1 to only process the prompt. */
+  numPredict?: number;
 }
 
 /**
@@ -172,6 +176,10 @@ export async function chatStream(
         messages,
         stream: true,
         ...(options.tools?.length ? { tools: options.tools } : {}),
+        ...(options.keepAlive ? { keep_alive: options.keepAlive } : {}),
+        ...(options.numPredict !== undefined
+          ? { options: { num_predict: options.numPredict } }
+          : {}),
       }),
       signal: options.signal,
     });

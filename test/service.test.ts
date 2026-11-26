@@ -476,6 +476,247 @@ describe("OllamaService", () => {
     expect(chunks.some((c) => c.message?.content === "44.5,-63.5")).toBe(true);
   });
 
+  function mcpWithGetValues(
+    chatBodies: {
+      messages: { role: string; content: string }[];
+      keep_alive?: string;
+      options?: { num_predict?: number };
+      tools?: { function: { name: string } }[];
+    }[],
+    getValuesArgs: unknown[],
+  ) {
+    return async (url: string, init?: { method?: string; body?: string }) => {
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/api/version")) {
+        return new Response(JSON.stringify({ version: "0.32.10" }), {
+          status: 200,
+        });
+      }
+      if (url.endsWith("/api/tags")) {
+        return new Response(
+          JSON.stringify({ models: [{ name: "llama3.2:3b" }] }),
+          { status: 200 },
+        );
+      }
+      if (url === "http://mcp.local/mcp" && method === "POST") {
+        const body = JSON.parse(init!.body!) as {
+          method: string;
+          id?: number;
+          params?: { name?: string; arguments?: unknown };
+        };
+        const reply = (result: unknown) =>
+          new Response(
+            JSON.stringify({ jsonrpc: "2.0", id: body.id, result }),
+            {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            },
+          );
+        if (body.method === "notifications/initialized") {
+          return new Response(null, { status: 202 });
+        }
+        if (body.method === "initialize") return reply({});
+        if (body.method === "tools/list") {
+          return reply({
+            tools: [{ name: "get_values" }, { name: "get_vessel_state" }],
+          });
+        }
+        if (body.method === "tools/call") {
+          getValuesArgs.push(body.params?.arguments);
+          return reply({
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  measurements: [
+                    {
+                      path: "environment.wind.speedApparent",
+                      value: 2.1,
+                      unit: "m/s",
+                      status: "ok",
+                      ageSeconds: 1,
+                    },
+                  ],
+                }),
+              },
+            ],
+          });
+        }
+      }
+      if (url.endsWith("/api/chat") && method === "POST") {
+        chatBodies.push(JSON.parse(init!.body!));
+        return ndjsonResponse([
+          { message: { role: "assistant", content: "ok" }, done: true },
+        ]);
+      }
+      throw new Error(`unexpected fetch: ${method} ${url}`);
+    };
+  }
+
+  const MCP_CONFIG = {
+    mcp: {
+      enabled: true,
+      connections: [
+        { name: "mcp", url: "http://mcp.local/mcp", enabled: true },
+      ],
+    },
+  };
+
+  it("registerRoutes: POST /api/chat puts a live snapshot in front of the latest question", async () => {
+    const chatBodies: Parameters<typeof mcpWithGetValues>[0] = [];
+    const getValuesArgs: unknown[] = [];
+    fetchImpl.mockImplementation(mcpWithGetValues(chatBodies, getValuesArgs));
+    const service = new OllamaService(app, { fetchImpl: fetchImpl as never });
+    const router = new FakeRouter();
+    service.registerRoutes(router as unknown as RouterLike, () => ({}));
+    service.start({
+      ...MCP_CONFIG,
+      chat: {
+        warmup: false,
+        snapshot: { paths: ["environment.wind.speedApparent"] },
+      },
+    });
+    await until(() => app.statuses.some((s) => s.startsWith("Running")));
+
+    const res = new FakeStreamResponse();
+    router.routes.get("POST /api/chat")!(
+      {
+        body: {
+          model: "llama3.2:3b",
+          messages: [
+            { role: "user", content: "earlier question" },
+            { role: "assistant", content: "earlier answer" },
+            { role: "user", content: "what's the wind?" },
+          ],
+        },
+      },
+      res,
+    );
+    await res.done;
+
+    expect(getValuesArgs).toEqual([
+      { paths: ["environment.wind.speedApparent"] },
+    ]);
+    const sent = chatBodies.at(-1)!;
+    expect(sent.keep_alive).toBe("30m");
+    // The snapshot replaces the tools by default.
+    expect(sent.tools).toBeUndefined();
+    expect(sent.messages[0]?.role).toBe("system");
+    // Only the latest user message carries the snapshot.
+    expect(sent.messages[1]?.content).toBe("earlier question");
+    expect(sent.messages[3]?.content).toMatch(
+      /^Current boat data[\s\S]*environment\.wind\.speedApparent: 4\.1 kn\n\nQuestion: what's the wind\?$/,
+    );
+
+    // The interaction log keeps the question as the user asked it.
+    const statusRes = new FakeResponse();
+    router.routes.get("GET /api/interactions")!({}, statusRes);
+    const body = (await statusRes.done) as {
+      interactions: { prompt: string }[];
+    };
+    expect(body.interactions[0]?.prompt).toBe("what's the wind?");
+  });
+
+  it("registerRoutes: POST /api/chat sends the question unchanged when the snapshot is off", async () => {
+    const chatBodies: Parameters<typeof mcpWithGetValues>[0] = [];
+    const getValuesArgs: unknown[] = [];
+    fetchImpl.mockImplementation(mcpWithGetValues(chatBodies, getValuesArgs));
+    const service = new OllamaService(app, { fetchImpl: fetchImpl as never });
+    const router = new FakeRouter();
+    service.registerRoutes(router as unknown as RouterLike, () => ({}));
+    service.start({
+      ...MCP_CONFIG,
+      chat: { warmup: false, snapshot: { enabled: false } },
+    });
+    await until(() => app.statuses.some((s) => s.startsWith("Running")));
+    const res = new FakeStreamResponse();
+    router.routes.get("POST /api/chat")!(
+      {
+        body: {
+          model: "llama3.2:3b",
+          messages: [{ role: "user", content: "hi" }],
+        },
+      },
+      res,
+    );
+    await res.done;
+    expect(getValuesArgs).toEqual([]);
+    expect(chatBodies.at(-1)!.messages.at(-1)!.content).toBe("hi");
+  });
+
+  it("start: warms the prompt cache with the system prompt and tools", async () => {
+    const chatBodies: Parameters<typeof mcpWithGetValues>[0] = [];
+    fetchImpl.mockImplementation(mcpWithGetValues(chatBodies, []));
+    const service = new OllamaService(app, { fetchImpl: fetchImpl as never });
+    service.start({
+      ...MCP_CONFIG,
+      chat: { keepAlive: "24h", snapshot: { withTools: true } },
+    });
+    await until(() => chatBodies.length > 0);
+    const warm = chatBodies[0]!;
+    expect(warm.options).toEqual({ num_predict: 1 });
+    expect(warm.keep_alive).toBe("24h");
+    expect(warm.messages).toEqual([
+      { role: "system", content: DEFAULT_SYSTEM_PROMPT },
+      { role: "user", content: "" },
+    ]);
+    // Tools in config order, so the cached prefix matches real requests.
+    expect(warm.tools?.map((t) => t.function.name)).toEqual([
+      "get_values",
+      "get_vessel_state",
+    ]);
+  });
+
+  it("start: warms without tools when the snapshot replaces them", async () => {
+    const chatBodies: Parameters<typeof mcpWithGetValues>[0] = [];
+    fetchImpl.mockImplementation(mcpWithGetValues(chatBodies, []));
+    const service = new OllamaService(app, { fetchImpl: fetchImpl as never });
+    service.start(MCP_CONFIG);
+    await until(() => chatBodies.length > 0);
+    expect(chatBodies[0]!.tools).toBeUndefined();
+    expect(chatBodies[0]!.keep_alive).toBe("30m");
+  });
+
+  it("registerRoutes: POST /api/chat still offers tools with a snapshot when withTools is on", async () => {
+    const chatBodies: Parameters<typeof mcpWithGetValues>[0] = [];
+    fetchImpl.mockImplementation(mcpWithGetValues(chatBodies, []));
+    const service = new OllamaService(app, { fetchImpl: fetchImpl as never });
+    const router = new FakeRouter();
+    service.registerRoutes(router as unknown as RouterLike, () => ({}));
+    service.start({
+      ...MCP_CONFIG,
+      chat: { warmup: false, snapshot: { withTools: true } },
+    });
+    await until(() => app.statuses.some((s) => s.startsWith("Running")));
+    const res = new FakeStreamResponse();
+    router.routes.get("POST /api/chat")!(
+      {
+        body: {
+          model: "llama3.2:3b",
+          messages: [{ role: "user", content: "hi" }],
+        },
+      },
+      res,
+    );
+    await res.done;
+    const sent = chatBodies.at(-1)!;
+    expect(sent.messages.at(-1)!.content).toMatch(/^Current boat data/);
+    expect(sent.tools?.map((t) => t.function.name)).toEqual([
+      "get_values",
+      "get_vessel_state",
+    ]);
+  });
+
+  it("start: skips the warm-up when it is turned off", async () => {
+    const chatBodies: Parameters<typeof mcpWithGetValues>[0] = [];
+    fetchImpl.mockImplementation(mcpWithGetValues(chatBodies, []));
+    const service = new OllamaService(app, { fetchImpl: fetchImpl as never });
+    service.start({ ...MCP_CONFIG, chat: { warmup: false } });
+    await until(() => app.statuses.some((s) => s.startsWith("Running")));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(chatBodies).toEqual([]);
+  });
+
   it("registerRoutes: POST /api/chat retries a tool call once after a stale MCP session", async () => {
     let chatCallCount = 0;
     let initCount = 0;

@@ -10,6 +10,7 @@ import {
   defaultSettings,
   isSemverTag,
   isValidMcpUrl,
+  isValidKeepAlive,
   effectiveSystemPrompt,
   DEFAULT_SYSTEM_PROMPT,
   isValidModelName,
@@ -147,7 +148,10 @@ describe("applyDefaults mcp tokens", () => {
 describe("chat system prompt", () => {
   it("defaults to the built-in prompt", () => {
     const settings = applyDefaults({});
-    expect(settings.chat).toEqual({ useSystemPrompt: true, systemPrompt: "" });
+    expect(settings.chat).toMatchObject({
+      useSystemPrompt: true,
+      systemPrompt: "",
+    });
     expect(effectiveSystemPrompt(settings.chat)).toBe(DEFAULT_SYSTEM_PROMPT);
   });
 
@@ -168,6 +172,56 @@ describe("chat system prompt", () => {
     expect(DEFAULT_SYSTEM_PROMPT.length).toBeLessThan(3000);
     expect(DEFAULT_SYSTEM_PROMPT).toMatch(/starboard/);
     expect(DEFAULT_SYSTEM_PROMPT).toMatch(/knots/);
+  });
+});
+
+describe("chat context settings", () => {
+  it("defaults to snapshot on, warm-up on and a 30m keep-alive", () => {
+    const { chat } = applyDefaults({});
+    expect(chat.snapshot.enabled).toBe(true);
+    expect(chat.snapshot.paths).toContain("environment.wind.directionTrue");
+    expect(chat.warmup).toBe(true);
+    expect(chat.keepAlive).toBe("30m");
+  });
+
+  it("sanitizes snapshot paths: drops invalid ones, dedupes, caps at 64", () => {
+    const { chat } = applyDefaults({
+      chat: {
+        snapshot: {
+          paths: [
+            " a.b ",
+            "a.b",
+            "bad path",
+            7,
+            ...Array(80)
+              .fill(0)
+              .map((_, i) => `p.${i}`),
+          ],
+        },
+      },
+    });
+    expect(chat.snapshot.paths[0]).toBe("a.b");
+    expect(chat.snapshot.paths).not.toContain("bad path");
+    expect(chat.snapshot.paths).toHaveLength(64);
+  });
+
+  it("respects an explicit empty path list", () => {
+    expect(
+      applyDefaults({ chat: { snapshot: { paths: [] } } }).chat.snapshot.paths,
+    ).toEqual([]);
+  });
+
+  it("accepts Ollama keep_alive durations and rejects garbage", () => {
+    expect(isValidKeepAlive("24h")).toBe(true);
+    expect(isValidKeepAlive("-1")).toBe(true);
+    expect(isValidKeepAlive("90s")).toBe(true);
+    expect(isValidKeepAlive("forever")).toBe(false);
+    expect(
+      applyDefaults({ chat: { keepAlive: "forever" } }).chat.keepAlive,
+    ).toBe("30m");
+    expect(applyDefaults({ chat: { keepAlive: " -1 " } }).chat.keepAlive).toBe(
+      "-1",
+    );
   });
 });
 

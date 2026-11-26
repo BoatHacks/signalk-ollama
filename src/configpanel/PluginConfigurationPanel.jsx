@@ -120,6 +120,21 @@ export default function PluginConfigurationPanel({ configuration, save }) {
     chat.useSystemPrompt !== undefined ? chat.useSystemPrompt : true,
   );
   const [systemPrompt, setSystemPrompt] = useState(chat.systemPrompt || "");
+  const snap = chat.snapshot || {};
+  const [snapshotEnabled, setSnapshotEnabled] = useState(
+    snap.enabled !== undefined ? snap.enabled : true,
+  );
+  // One path per line; empty keeps the plugin's default path list.
+  const [snapshotPaths, setSnapshotPaths] = useState(
+    Array.isArray(snap.paths) ? snap.paths.join("\n") : "",
+  );
+  const [snapshotWithTools, setSnapshotWithTools] = useState(
+    snap.withTools === true,
+  );
+  const [warmup, setWarmup] = useState(
+    chat.warmup !== undefined ? chat.warmup : true,
+  );
+  const [keepAlive, setKeepAlive] = useState(chat.keepAlive || "30m");
 
   const { status, loading, refresh } = useStatusPoll(`${BASE}/api/status`, {
     fallback: { status: "not_running" },
@@ -236,7 +251,24 @@ export default function PluginConfigurationPanel({ configuration, save }) {
         port !== "" && Number.isFinite(portNumber) ? portNumber : DEFAULT_PORT,
       advanced: { bind, memoryLimit, restartPolicy, gpu },
       mcp: { enabled: mcpEnabled, connections: mcpConnections },
-      chat: { useSystemPrompt, systemPrompt: systemPrompt.trim() },
+      chat: {
+        useSystemPrompt,
+        systemPrompt: systemPrompt.trim(),
+        snapshot: {
+          enabled: snapshotEnabled,
+          withTools: snapshotWithTools,
+          ...(snapshotPaths.trim() !== ""
+            ? {
+                paths: snapshotPaths
+                  .split("\n")
+                  .map((p) => p.trim())
+                  .filter((p) => p !== ""),
+              }
+            : {}),
+        },
+        warmup,
+        keepAlive: keepAlive.trim() || "30m",
+      },
     });
     setSaved("Saved. Signal K restarts the plugin with the new configuration.");
   };
@@ -448,6 +480,65 @@ export default function PluginConfigurationPanel({ configuration, save }) {
           disabled={!useSystemPrompt}
           onChange={(e) => setSystemPrompt(e.target.value)}
           placeholder="(built-in Signal K prompt)"
+        />
+      </FieldRow>
+      <FieldRow
+        label="Live data snapshot"
+        hint="read these paths through the MCP get_values tool before each question and give the model the values in knots, degrees, °C"
+      >
+        <input
+          type="checkbox"
+          checked={snapshotEnabled}
+          onChange={(e) => setSnapshotEnabled(e.target.checked)}
+        />
+      </FieldRow>
+      <FieldRow
+        label="Snapshot paths"
+        hint="one Signal K path per line; leave empty for the default set (position, speed, heading, wind, depth, weather, house battery)"
+      >
+        <textarea
+          style={{
+            ...S.input,
+            width: 420,
+            height: 100,
+            fontFamily: "monospace",
+          }}
+          value={snapshotPaths}
+          disabled={!snapshotEnabled}
+          onChange={(e) => setSnapshotPaths(e.target.value)}
+          placeholder={"navigation.position\nenvironment.wind.speedApparent"}
+        />
+      </FieldRow>
+      <FieldRow
+        label="Tools with a snapshot"
+        hint="off: answer from the snapshot without tools (small models misuse them); on: also offer the MCP tools, for larger models"
+      >
+        <input
+          type="checkbox"
+          checked={snapshotWithTools}
+          disabled={!snapshotEnabled}
+          onChange={(e) => setSnapshotWithTools(e.target.checked)}
+        />
+      </FieldRow>
+      <FieldRow
+        label="Warm up prompt cache"
+        hint="when Ollama is ready, process the system prompt and tool list once so the first question is faster"
+      >
+        <input
+          type="checkbox"
+          checked={warmup}
+          onChange={(e) => setWarmup(e.target.checked)}
+        />
+      </FieldRow>
+      <FieldRow
+        label="Keep model loaded"
+        hint="e.g. 30m or 24h; -1 keeps it (and its prompt cache) loaded until Ollama restarts"
+      >
+        <input
+          style={{ ...S.input, width: 90 }}
+          value={keepAlive}
+          onChange={(e) => setKeepAlive(e.target.value)}
+          placeholder="30m"
         />
       </FieldRow>
 

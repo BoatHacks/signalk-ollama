@@ -14,6 +14,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   live values with the MCP tools. Replace it under **Chat** in the config
   panel (`chat.systemPrompt`) or turn it off (`chat.useSystemPrompt`). The
   session log notes which prompt a chat used.
+- A live data snapshot for `/api/chat`: before each turn the plugin reads a
+  set of Signal K paths through the MCP `get_values` tool and puts them,
+  converted to knots, degrees, °C, hPa and percent, in front of the latest
+  question. Configure it under `chat.snapshot`. When a snapshot was sent,
+  the MCP tools are not offered unless `chat.snapshot.withTools` is on,
+  because llama3.2:3b calls a tool on every turn when it has them.
+- A prompt cache warm-up: when Ollama is ready the plugin processes the
+  system prompt and MCP tool list once, so the first question starts from
+  cached work. `chat.keepAlive` (default `30m`) sets how long the model
+  stays loaded.
+
+### Fixed
+
+- The MCP tool list offered to the model no longer depends on which server
+  answered first, so the prompt's start stays identical between requests.
 
 ## [0.3.0] - 2026-11-26
 
