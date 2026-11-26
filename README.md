@@ -54,6 +54,8 @@ custom-panel support you get a plain settings form with the same options.
 | `advanced.gpu`           | `none`                                                                                                  | `none` (CPU), `amd` (ROCm), or `nvidia` (best-effort). See "GPU acceleration".                                                                                                                                                                                                                                                                                                            |
 | `mcp.enabled`            | `true`                                                                                                  | Offer tools from `mcp.connections` to the model on every chat turn (see "MCP tools in chat").                                                                                                                                                                                                                                                                                             |
 | `mcp.connections`        | [signalk-mcp](https://github.com/arodus/signalk-mcp) at `http://localhost:3000/plugins/signalk-mcp/mcp` | [Model Context Protocol](https://modelcontextprotocol.io) servers (Streamable HTTP) reachable for tool calls. Add, remove, or disable connections in the config panel. Each connection takes an optional bearer `token` for servers that require one (e.g. a Signal K user token for [signalk-mcp](https://github.com/arodus/signalk-mcp)).                                               |
+| `chat.useSystemPrompt`   | `true`                                                                                                  | Prepend a system prompt to `/api/chat` conversations that don't start with their own (see "System prompt").                                                                                                                                                                                                                                                                               |
+| `chat.systemPrompt`      | `""`                                                                                                    | Custom system prompt. Empty uses the built-in Signal K prompt.                                                                                                                                                                                                                                                                                                                            |
 
 ### Sizing
 
@@ -170,6 +172,23 @@ The token is never returned by `/api/mcp/status` or written to the session
 log. Any other Streamable HTTP MCP server works too, e.g.
 [signalk-mcp-container](https://github.com/BoatHacks/signalk-mcp-container)
 at `http://localhost:8000/mcp`.
+
+### System prompt
+
+Small local models read raw Signal K data badly on their own: they report
+an apparent wind angle as a compass bearing, or m/s without converting to
+knots. So `/api/chat` prepends a short built-in system prompt to every
+conversation that doesn't start with its own `system` message. It covers
+Signal K's SI units, apparent vs. true wind and the starboard-positive angle
+convention, and tells the model to read live values with the MCP tools and
+call `get_values` for anything missing.
+
+Replace it with your own text under **Chat** in the config panel
+(`chat.systemPrompt`), or turn it off (`chat.useSystemPrompt: false`). Keep
+it short, since it is sent on every turn next to the MCP tool descriptions
+and the default model has a 4096-token context. A 3B model still makes
+mistakes with it; a 7-8B tool-calling model such as `qwen2.5:7b` follows it
+much better if your hardware has the memory.
 
 Manage connections from the config panel's **MCP tool connections**
 section: toggle MCP on/off, add/remove/enable/disable Streamable HTTP

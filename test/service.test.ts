@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RouterLike } from "signalk-container-helper";
 import { OllamaService } from "../src/service.js";
+import { DEFAULT_SYSTEM_PROMPT } from "../src/config.js";
 import {
   FakeManager,
   FakeRouter,
@@ -238,6 +239,61 @@ describe("OllamaService", () => {
       response: "Hi!",
       error: null,
     });
+  });
+
+  function chatRequestMessages(): { role: string; content: string }[][] {
+    return fetchImpl.mock.calls
+      .filter(([url]) => String(url).endsWith("/api/chat"))
+      .map(
+        ([, init]) =>
+          (
+            JSON.parse((init as { body: string }).body) as {
+              messages: { role: string; content: string }[];
+            }
+          ).messages,
+      );
+  }
+
+  async function runChat(
+    config: Record<string, unknown>,
+    messages: { role: string; content: string }[],
+  ): Promise<{ role: string; content: string }[]> {
+    const service = new OllamaService(app, { fetchImpl: fetchImpl as never });
+    const router = new FakeRouter();
+    service.registerRoutes(router as unknown as RouterLike, () => ({}));
+    service.start(config);
+    await until(() => app.statuses.some((s) => s.startsWith("Running")));
+    const res = new FakeStreamResponse();
+    router.routes.get("POST /api/chat")!(
+      { body: { model: "llama3.2:3b", messages } },
+      res,
+    );
+    await res.done;
+    const sent = chatRequestMessages();
+    return sent[sent.length - 1] ?? [];
+  }
+
+  it("registerRoutes: POST /api/chat prepends the built-in system prompt", async () => {
+    const sent = await runChat({}, [{ role: "user", content: "hi" }]);
+    expect(sent[0]).toEqual({ role: "system", content: DEFAULT_SYSTEM_PROMPT });
+    expect(sent[1]).toEqual({ role: "user", content: "hi" });
+  });
+
+  it("registerRoutes: POST /api/chat keeps a caller's own system message", async () => {
+    const sent = await runChat({}, [
+      { role: "system", content: "mine" },
+      { role: "user", content: "hi" },
+    ]);
+    expect(sent.filter((m) => m.role === "system")).toEqual([
+      { role: "system", content: "mine" },
+    ]);
+  });
+
+  it("registerRoutes: POST /api/chat sends no system prompt when turned off", async () => {
+    const sent = await runChat({ chat: { useSystemPrompt: false } }, [
+      { role: "user", content: "hi" },
+    ]);
+    expect(sent.some((m) => m.role === "system")).toBe(false);
   });
 
   it("registerRoutes: POST /api/chat with a sessionId records a downloadable backend log", async () => {

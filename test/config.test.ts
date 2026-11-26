@@ -10,6 +10,8 @@ import {
   defaultSettings,
   isSemverTag,
   isValidMcpUrl,
+  effectiveSystemPrompt,
+  DEFAULT_SYSTEM_PROMPT,
   isValidModelName,
   resolveTag,
 } from "../src/config.js";
@@ -139,6 +141,33 @@ describe("applyDefaults mcp tokens", () => {
       { name: "b", url: "http://b.local/mcp", enabled: true },
       { name: "c", url: "http://c.local/mcp", enabled: true },
     ]);
+  });
+});
+
+describe("chat system prompt", () => {
+  it("defaults to the built-in prompt", () => {
+    const settings = applyDefaults({});
+    expect(settings.chat).toEqual({ useSystemPrompt: true, systemPrompt: "" });
+    expect(effectiveSystemPrompt(settings.chat)).toBe(DEFAULT_SYSTEM_PROMPT);
+  });
+
+  it("uses a trimmed custom prompt when set", () => {
+    const settings = applyDefaults({ chat: { systemPrompt: "  Be brief.  " } });
+    expect(effectiveSystemPrompt(settings.chat)).toBe("Be brief.");
+  });
+
+  it("returns null when turned off, even with a custom prompt", () => {
+    const settings = applyDefaults({
+      chat: { useSystemPrompt: false, systemPrompt: "Be brief." },
+    });
+    expect(effectiveSystemPrompt(settings.chat)).toBeNull();
+  });
+
+  it("keeps the built-in prompt short enough for a 4k context", () => {
+    // ~4 chars per token: stay well under 1k tokens next to the tool schemas.
+    expect(DEFAULT_SYSTEM_PROMPT.length).toBeLessThan(3000);
+    expect(DEFAULT_SYSTEM_PROMPT).toMatch(/starboard/);
+    expect(DEFAULT_SYSTEM_PROMPT).toMatch(/knots/);
   });
 });
 

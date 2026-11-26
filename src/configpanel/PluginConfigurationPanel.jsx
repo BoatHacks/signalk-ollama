@@ -115,6 +115,12 @@ export default function PluginConfigurationPanel({ configuration, save }) {
   const [mcpTesting, setMcpTesting] = useState(false);
   const [mcpTestResults, setMcpTestResults] = useState(null);
 
+  const chat = cfg.chat || {};
+  const [useSystemPrompt, setUseSystemPrompt] = useState(
+    chat.useSystemPrompt !== undefined ? chat.useSystemPrompt : true,
+  );
+  const [systemPrompt, setSystemPrompt] = useState(chat.systemPrompt || "");
+
   const { status, loading, refresh } = useStatusPoll(`${BASE}/api/status`, {
     fallback: { status: "not_running" },
   });
@@ -230,6 +236,7 @@ export default function PluginConfigurationPanel({ configuration, save }) {
         port !== "" && Number.isFinite(portNumber) ? portNumber : DEFAULT_PORT,
       advanced: { bind, memoryLimit, restartPolicy, gpu },
       mcp: { enabled: mcpEnabled, connections: mcpConnections },
+      chat: { useSystemPrompt, systemPrompt: systemPrompt.trim() },
     });
     setSaved("Saved. Signal K restarts the plugin with the new configuration.");
   };
@@ -418,6 +425,30 @@ export default function PluginConfigurationPanel({ configuration, save }) {
             {mcpTestResults.error}
           </span>
         )}
+      </FieldRow>
+
+      <SectionTitle>Chat</SectionTitle>
+      <FieldRow
+        label="Use a system prompt"
+        hint="prepended to chats that don't bring their own; the built-in one teaches Signal K's SI units and wind conventions"
+      >
+        <input
+          type="checkbox"
+          checked={useSystemPrompt}
+          onChange={(e) => setUseSystemPrompt(e.target.checked)}
+        />
+      </FieldRow>
+      <FieldRow
+        label="Custom system prompt"
+        hint="leave empty for the built-in Signal K prompt; keep it short, it is sent on every turn"
+      >
+        <textarea
+          style={{ ...S.input, width: 420, height: 120, fontFamily: "inherit" }}
+          value={systemPrompt}
+          disabled={!useSystemPrompt}
+          onChange={(e) => setSystemPrompt(e.target.value)}
+          placeholder="(built-in Signal K prompt)"
+        />
       </FieldRow>
 
       <SectionTitle>Settings</SectionTitle>

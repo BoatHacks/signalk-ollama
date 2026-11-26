@@ -4,6 +4,17 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+
+- A built-in system prompt for `/api/chat`, prepended to conversations that
+  don't bring their own. It teaches the model Signal K's SI units, apparent
+  vs. true wind and the starboard-positive angle convention, and to read
+  live values with the MCP tools. Replace it under **Chat** in the config
+  panel (`chat.systemPrompt`) or turn it off (`chat.useSystemPrompt`). The
+  session log notes which prompt a chat used.
+
 ## [0.3.0] - 2026-11-26
 
 ### Added

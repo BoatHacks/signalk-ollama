@@ -55,6 +55,13 @@ export interface McpSettings {
   connections: McpConnectionSettings[];
 }
 
+export interface ChatSettings {
+  /** Prepend a system prompt to chats that don't bring their own. */
+  useSystemPrompt: boolean;
+  /** Custom system prompt; empty means DEFAULT_SYSTEM_PROMPT. */
+  systemPrompt: string;
+}
+
 export interface OllamaSettings {
   imageTag: string;
   /** Models to pull automatically once the server answers, e.g. "llama3.2:3b". */
@@ -62,6 +69,7 @@ export interface OllamaSettings {
   port: number;
   advanced: AdvancedSettings;
   mcp: McpSettings;
+  chat: ChatSettings;
 }
 
 /** ~2.0 GB download — small enough to be a sane out-of-the-box default. */
@@ -74,6 +82,42 @@ export const DEFAULT_MODEL = "llama3.2:3b";
  */
 export const DEFAULT_MCP_CONNECTION_NAME = "signalk-mcp";
 export const DEFAULT_MCP_URL = "http://localhost:3000/plugins/signalk-mcp/mcp";
+/**
+ * Built-in system prompt for /api/chat. Small local models read Signal K's SI
+ * units and wind angles badly without it (e.g. an apparent wind angle
+ * reported as a compass bearing, m/s never converted to knots). Kept short:
+ * it is sent on every turn next to the MCP tool schemas, and the default
+ * model's context is only 4096 tokens.
+ */
+export const DEFAULT_SYSTEM_PROMPT =
+  "You are the assistant on a sailing boat, answering questions about the boat from its live Signal K data. Use the tools to read current values instead of guessing. If the first tool result is incomplete, call get_values with a list of the missing paths. Only read data unless the user clearly asks you to change something.\n" +
+  "\n" +
+  "Signal K values are in SI units. Convert them in your answer:\n" +
+  "- Speeds are m/s. Give knots (1 m/s = 1.944 kn).\n" +
+  "- Angles are radians. Give degrees (1 rad = 57.3°).\n" +
+  "- Temperatures are kelvin. Give °C (subtract 273.15).\n" +
+  "- Pressures are pascals. Give hPa (divide by 100).\n" +
+  "- Ratios such as battery state of charge are 0 to 1. Give percent.\n" +
+  "\n" +
+  "Wind:\n" +
+  "- environment.wind.angleApparent and angleTrueWater are measured from the bow, -180° to +180°. Positive means the wind comes from starboard, negative from port. They are not compass bearings.\n" +
+  "- environment.wind.directionTrue and directionMagnetic are compass bearings the wind blows from, 0° to 360° (0° north, 90° east, 180° south, 270° west).\n" +
+  "- environment.wind.speedApparent is the wind felt on board. speedTrue and speedOverGround are true wind speeds.\n" +
+  "Say which kind of wind you are reporting. If only apparent wind is available, say so.\n" +
+  "\n" +
+  "Answer in plain sentences, never as JSON or tool-call text. Keep answers short and practical, like a crew member reporting to the skipper. If a value is missing or stale, say so instead of inventing one.";
+
+/**
+ * The system prompt a chat gets, or null for none: the custom prompt if set,
+ * else the built-in one, unless turned off.
+ */
+export function effectiveSystemPrompt(chat: ChatSettings): string | null {
+  if (!chat.useSystemPrompt) return null;
+  return chat.systemPrompt.trim() !== ""
+    ? chat.systemPrompt.trim()
+    : DEFAULT_SYSTEM_PROMPT;
+}
+
 /** How to get the token signalk-mcp always requires, shown in the config UI. */
 export const MCP_TOKEN_HINT =
   "signalk-mcp always needs a Signal K token, even when guest reads are " +
@@ -110,6 +154,7 @@ export function defaultSettings(): OllamaSettings {
         },
       ],
     },
+    chat: { useSystemPrompt: true, systemPrompt: "" },
   };
 }
 
@@ -216,6 +261,18 @@ export function applyDefaults(raw: unknown): OllamaSettings {
   const gpu =
     adv.gpu === "amd" || adv.gpu === "nvidia" ? adv.gpu : defaults.advanced.gpu;
 
+  const chatRaw = isRecord(raw.chat) ? raw.chat : {};
+  const chat: ChatSettings = {
+    useSystemPrompt:
+      typeof chatRaw.useSystemPrompt === "boolean"
+        ? chatRaw.useSystemPrompt
+        : defaults.chat.useSystemPrompt,
+    systemPrompt:
+      typeof chatRaw.systemPrompt === "string"
+        ? chatRaw.systemPrompt.trim()
+        : defaults.chat.systemPrompt,
+  };
+
   const mcpRaw = isRecord(raw.mcp) ? raw.mcp : {};
   const mcpEnabled =
     typeof mcpRaw.enabled === "boolean" ? mcpRaw.enabled : defaults.mcp.enabled;
@@ -231,6 +288,7 @@ export function applyDefaults(raw: unknown): OllamaSettings {
     port,
     advanced: { bind, memoryLimit, restartPolicy, gpu },
     mcp: { enabled: mcpEnabled, connections: mcpConnections },
+    chat,
   };
 }
 
@@ -452,10 +510,37 @@ export const CONFIG_SCHEMA = {
         },
       },
     },
+    chat: {
+      type: "object",
+      title: "Chat",
+      properties: {
+        useSystemPrompt: {
+          type: "boolean",
+          title: "Use a system prompt",
+          default: true,
+          description:
+            "Prepend a system prompt to /api/chat conversations that don't " +
+            "start with their own. The built-in one teaches the model Signal " +
+            "K's SI units and wind conventions, and to read live values with " +
+            "the MCP tools.",
+        },
+        systemPrompt: {
+          type: "string",
+          title: "Custom system prompt",
+          default: "",
+          description:
+            "Leave empty to use the built-in Signal K prompt. Keep it short: " +
+            "it is sent on every turn, next to the MCP tool descriptions.",
+        },
+      },
+    },
   },
 } as const;
 
 export const UI_SCHEMA = {
+  chat: {
+    systemPrompt: { "ui:widget": "textarea" },
+  },
   models: {
     "ui:options": { orderable: false },
   },

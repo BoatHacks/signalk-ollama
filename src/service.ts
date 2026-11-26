@@ -18,11 +18,13 @@ import {
 } from "signalk-container-helper";
 import {
   DEFAULT_PORT,
+  DEFAULT_SYSTEM_PROMPT,
   IMAGE,
   buildContainerConfig,
   isSemverTag,
   isValidModelName,
   applyDefaults,
+  effectiveSystemPrompt,
   resolveTag,
   type OllamaSettings,
 } from "./config.js";
@@ -571,7 +573,24 @@ export class OllamaService {
         sessionId,
         `mcp tools offered: ${tools.length === 0 ? "(none)" : tools.map((t) => t.function.name).join(", ")}`,
       );
-      const conversation: ChatMessage[] = [...messages];
+      const systemPrompt = effectiveSystemPrompt(this.settings.chat);
+      const callerHasSystem = messages[0]?.role === "system";
+      this.logSession(
+        sessionId,
+        `system prompt: ${
+          callerHasSystem
+            ? "from the request"
+            : systemPrompt === null
+              ? "none"
+              : systemPrompt === DEFAULT_SYSTEM_PROMPT
+                ? "built-in"
+                : "custom"
+        }`,
+      );
+      const conversation: ChatMessage[] =
+        systemPrompt !== null && !callerHasSystem
+          ? [{ role: "system", content: systemPrompt }, ...messages]
+          : [...messages];
       for (let round = 1; ; round += 1) {
         let roundContent = "";
         let pendingToolCalls: ToolCall[] = [];
