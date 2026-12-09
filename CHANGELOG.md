@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-09
+
 ### Added
 
 - A built-in system prompt for `/api/chat`, prepended to conversations that
@@ -29,6 +31,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - The MCP tool list offered to the model no longer depends on which server
   answered first, so the prompt's start stays identical between requests.
+
+### Security
+
+- Updated the development dependencies terser to 5.51.4, minimatch to
+  11.0.12 and cross-spawn to 7.1.2, clearing open Dependabot alerts. Nothing
+  in the published package changes.
 
 ## [0.3.0] - 2026-11-26
 
